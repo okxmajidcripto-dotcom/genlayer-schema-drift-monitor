@@ -58,3 +58,13 @@ diff on a wrong one — not a rubber stamp.
 
 `python3 tests/test_logic.py` — pure schema logic, no network: value
 independence, bool-vs-int, number, missing paths, canonical ordering.
+
+## v2 (22 Dec 2026) - steward feedback fix
+Mismatches are now structured JSON records {"path","expected","actual"},
+sorted by path, serialized with json.dumps(sort_keys=True,
+separators=(",", ":")). The encoding is injective (paths containing
+':' ';' '->' cannot collide), is what strict_eq compares, and is stored
+on-chain. Deployed Studionet: 0x9E4a7eCeC92720b86562A5a8B8D3dE9325D5863b
+deploy tx 0xb1b85c76f11d18c5566d389976da716911dff9c905cecd5f2c3cfb50899995c3,
+check tx 0x2c4b50416276887d77efd75c419b57a9def76ccadd64c661814da047a01ad0e6
+stored report {"mismatches":[{"actual":"MISSING","expected":"str","path":"a"},...],"status":"DRIFT"}.

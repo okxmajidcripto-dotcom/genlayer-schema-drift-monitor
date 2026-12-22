@@ -1,30 +1,24 @@
 # { "Depends": "py-genlayer:1jb45aa8ynh2a9c9xn3b7qqh8sm5q93hwfp7jqmwsfhh8jpz09h6" }
-"""SchemaDriftMonitor - consensus-pinned API schema checks, no LLM.
+"""SchemaDriftMonitor v2 - consensus-pinned API schema checks, no LLM.
 
-Agents and scripts break silently when a public API renames a field or
-changes a type (id: int -> str). A single off-chain monitor is one
-machine's word, and value-based checks cannot reach validator consensus
-because values move between fetches.
+Fix for steward review of v1: the v1 report joined mismatches into one
+string ("path:want->got;..."), which is ambiguous - a pinned path can
+itself contain ':' ';' or '->', so two different failing path sets can
+produce identical bytes and strict equality would accept a report that
+does not bind the exact diff.
 
-This contract pins only the *shape* of a JSON endpoint:
+v2 encodes every mismatch as a structured JSON record
+{"path": ..., "expected": ..., "actual": ...} ("actual": "MISSING" when
+absent), sorts records by path, and serializes the whole report with
+json.dumps(sort_keys=True, separators=(",", ":")). That encoding is
+injective: different mismatch sets always produce different bytes.
+The exact encoding is what strict_eq compares and what is stored
+on-chain in history/latest.
 
-1. register_monitor(name, url, expected_json) stores a schema as
-   {"dot.path": "type", ...} with types str/int/float/number/bool/
-   list/dict/null. Registration is deterministic and validated.
-2. check(index) fetches the endpoint in a non-deterministic block,
-   walks each pinned path, and builds a canonical report: paths sorted,
-   values discarded, only MISSING / actual type kept.
-3. Because values are discarded, honest validators fetching seconds
-   apart produce byte-identical reports, so consensus uses strict
-   equality (gl.eq_principle.strict_eq) - no LLM, no prompt, nothing
-   to jailbreak. The endpoint body is parsed as data only.
-4. Status OK / DRIFT / UNREACHABLE plus the exact per-path diff is
-   appended to on-chain history anyone can audit.
-
-Limits, stated plainly: public unauthenticated JSON GET endpoints only;
-it checks shape, not value correctness; an endpoint that flaps during
-the consensus window can fail strict equality and must be re-checked.
-No payable methods, holds no funds.
+Otherwise unchanged: register_monitor pins {"dot.path": "type"},
+check() fetches in a non-deterministic block, discards values, keeps
+only shape. Public unauthenticated JSON GET only, https only, no
+payable methods, holds no funds.
 """
 from genlayer import *
 import json
@@ -35,7 +29,7 @@ TYPES = ("str", "int", "float", "number", "bool", "list", "dict", "null")
 def _type_of(value):
     if value is None:
         return "null"
-    if isinstance(value, bool):  # before int: bool is an int subclass
+    if isinstance(value, bool):
         return "bool"
     if isinstance(value, int):
         return "int"
@@ -63,19 +57,23 @@ def _lookup(data, path):
 
 
 def _report(data, expected):
-    """Canonical, value-free diff. Same shape in -> same bytes out."""
-    diffs = []
+    """Canonical structured diff. Injective encoding, value-free."""
+    mismatches = []
     for path in sorted(expected):
         want = expected[path]
         value, found = _lookup(data, path)
         if not found:
-            diffs.append(path + ":MISSING(expected " + want + ")")
+            mismatches.append({"path": path, "expected": want, "actual": "MISSING"})
             continue
         got = _type_of(value)
         ok = got == want or (want == "number" and got in ("int", "float"))
         if not ok:
-            diffs.append(path + ":" + want + "->" + got)
-    return ("DRIFT|" + ";".join(diffs)) if diffs else "OK"
+            mismatches.append({"path": path, "expected": want, "actual": got})
+    report = {
+        "status": "DRIFT" if mismatches else "OK",
+        "mismatches": mismatches,
+    }
+    return json.dumps(report, sort_keys=True, separators=(",", ":"))
 
 
 class SchemaDriftMonitor(gl.Contract):
@@ -120,13 +118,17 @@ class SchemaDriftMonitor(gl.Contract):
                 resp = gl.nondet.web.get(url)
                 data = json.loads(resp.body.decode("utf-8", errors="ignore"))
             except Exception:
-                return "UNREACHABLE"
+                return json.dumps(
+                    {"status": "UNREACHABLE", "mismatches": []},
+                    sort_keys=True, separators=(",", ":"),
+                )
             return _report(data, expected)
 
         result = gl.eq_principle.strict_eq(fetch_and_diff)
+        parsed = json.loads(result)
         entry = json.dumps(
             {"monitor": i, "name": monitor["name"], "url": url,
-             "status": result.split("|")[0], "report": result,
+             "status": parsed["status"], "report": result,
              "checker": str(gl.message.sender_address)},
             sort_keys=True,
         )
